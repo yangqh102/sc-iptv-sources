@@ -37,6 +37,10 @@ jobs:
 
       - name: Show outputs
         run: |
+          if [ ! -d dist ]; then
+            echo "dist 未生成（上游源尚未配置），跳过统计"
+            exit 0
+          fi
           ls -l dist
           {
             echo "## IPTV 源生成结果"
@@ -69,7 +73,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git add -f dist
+          if [ -d dist ]; then git add -f dist; fi
           git diff --staged --quiet || git commit -m "chore: update sources $(date -u +'%Y-%m-%d')"
           git push
 
