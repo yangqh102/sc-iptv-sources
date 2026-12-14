@@ -2,7 +2,10 @@
 
 面向**四川移动宽带**用户的 IPTV 直播源项目：自动抓取上游单播源、合并手工维护的组播清单，生成可直接订阅的 `m3u` 播放列表，并借 GitHub Actions 每天自动更新。
 
-> **当前状态**：项目脚手架已按四川移动搭建完成，`config.json` 的 `unicast_sources` 与 `sources/cmcc_sc_multicast.txt` 的组播清单需补入四川实际数据后即可产出频道。
+> **当前状态（2026-12-14）**：
+> - **组播**：`sources/cmcc_sc_multicast.txt` 现有 312 条（网段 `239.10.0.0/24`、`239.11.0.0/24`，端口 `5140`），来源为**公开渠道整理**（GitHub 公开清单 + 恩山论坛帖子），**尚未在四川移动家宽内逐条实测**；
+> - **单播**：`config.json` 的 `unicast_sources` 暂无四川可用的实际 OTT 源，`dist/cmcc_sc_unicast.m3u` 是空清单；
+> - **收尾动作**：在四川移动家宽内运行 `python scripts/update.py collect check --report sources/check_report.md`，逐条实测组播清单，剔除无流条目后重新生成 `dist/`，即可达到与重庆同结构项目一致的「网内实采 + 实测验证」水平。
 
 > 单播源（`http://...m3u8`）只在四川移动宽带下可达；组播源（`rtp://...`）需处于移动内网并配合 **udpxy / msd_lite** 转单播后才能播放。
 
@@ -50,6 +53,8 @@ IPTV 直播源地址经常变动，手工维护一份清单很快就会失效。
 ## 二、订阅地址
 
 仓库：`yangqh102/sc-iptv-sources`，分支：`main`
+
+> 目前**单播清单为空**、组播清单为公开整理版（未网内实测），订阅后大概率只有部分组播地址有流。按第六节 `collect check` 在四川移动家宽内实测一轮后，清单会自动变成「网内实测版」。
 
 | 文件 | 订阅地址 | 适用场景 |
 | --- | --- | --- |
@@ -110,7 +115,7 @@ IPTV 直播源地址经常变动，手工维护一份清单很快就会失效。
 
 - 单播地址是 `m3u8`（HLS），播放器需支持 HLS；老旧播放器可能只有声音或黑屏，换 TVBox / Kodi / IPTV Pro 一般正常。
 - 频道名后缀是画质规格：`4K` = 2160p、`HD` = 1080p、不带后缀多为 720p/576p；同一频道的不同画质档会各占一条，按画质从高到低排列，卡顿时往下选一档（个别频道未实测分辨率的地址显示为 ` ·线路2`，规则见第十节）。
-- 第一次导入解析较慢属正常现象，频道数约一百多，解析完成后会缓存。
+- 第一次导入解析较慢属正常现象，当前组播清单约 289 条频道，解析完成后会缓存。
 
 ---
 
@@ -118,7 +123,7 @@ IPTV 直播源地址经常变动，手工维护一份清单很快就会失效。
 
 ### 为什么需要转单播
 
-`rtp://239.x.x.x:9000` 是组播协议，普通播放器、Wi-Fi 设备基本都不支持，必须在内网有一台设备把组播「接」进来再转成普通 HTTP 流——这就是 udpxy 或 msd_lite 的作用。
+`rtp://239.x.x.x:5140` 是组播协议，普通播放器、Wi-Fi 设备基本都不支持，必须在内网有一台设备把组播「接」进来再转成普通 HTTP 流——这就是 udpxy 或 msd_lite 的作用。
 
 ### 前提条件
 
@@ -133,7 +138,7 @@ IPTV 直播源地址经常变动，手工维护一份清单很快就会失效。
 仓库里的清单是公开的、由 CI 每天自动生成的，不会写死任何私有内网 IP，统一使用固定主机名 `udpxy.lan`：
 
 ```
-rtp://239.x.x.17:9000  →  http://udpxy.lan:4022/rtp/239.x.x.17:9000
+rtp://239.x.x.17:5140  →  http://udpxy.lan:4022/rtp/239.x.x.17:5140
 ```
 
 为什么用主机名而不是 IP：
@@ -146,7 +151,7 @@ rtp://239.x.x.17:9000  →  http://udpxy.lan:4022/rtp/239.x.x.17:9000
 
 | 地址 | 是否变化 | 说明 |
 | --- | --- | --- |
-| `rtp://239.x.x.x:9000` | **不变** | 运营商固定的组播地址，不随家庭网络 IP 变化，因此可以安全地写进仓库清单 |
+| `rtp://239.x.x.x:5140` | **不变** | 运营商固定的组播地址，不随家庭网络 IP 变化，因此可以安全地写进仓库清单 |
 | `http://udpxy.lan:4022/rtp/...` 中的 `udpxy.lan` | 由你决定 | 只是「哪台设备做转播」的名字，绑定关系在你自己的内网维护 |
 
 ### 把 udpxy.lan 绑定到实际地址
@@ -202,27 +207,53 @@ python scripts/update.py --timeout 5 --workers 32
 
 ### 频道采集（扩充频道池）
 
-`scripts/update.py collect` 用来发现清单里还没有的频道，三种模式：
+`scripts/update.py collect` 用来把清单从「公开整理」变成「网内实测」，四种模式：
 
 ```bash
-# 1) 扫描组播网段：逐个加入组播组看有没有码流，把清单外的有效地址写入候选文件
-python scripts/update.py collect scan --segment <四川组播网段>
+# 1) 逐条实测主清单：312 条串行探一遍，报告列出哪些有流、哪些无流（只验证不写盘）
+python scripts/update.py collect check --report sources/check_report.md
 
-# 多个网段一起扫（可重复传 --segment，或用逗号分隔），并输出扫描报告
-python scripts/update.py collect scan --segment <四川组播网段A> --segment <四川组播网段B> --report sources/scan_report.md
+#    确认报告无误后加 --apply：按实测结果重写主清单，只保留有流的频道
+python scripts/update.py collect check --report sources/check_report.md --apply
 
-# 只扫清单外的地址，减少耗时
-python scripts/update.py collect scan --segment <四川组播网段> --only-free
+# 2) 扫描网段，找清单外的新地址。先抽样确认网段对不对，再逐地址精扫
+python scripts/update.py collect scan --sample 8
+python scripts/update.py collect scan --segment 239.10.0.0/24 --segment 239.11.0.0/24 --port 5140 --only-free --report sources/scan_report.md
 
-# 2) 从外部 m3u/txt 导入：只保留落在目标网段/端口的 rtp 地址
+#    多网卡机器：指定接光猫 IPTV 口那块网卡的 IPv4
+python scripts/update.py collect scan --sample 8 --iface 192.168.1.10
+
+# 3) 从外部 m3u/txt 导入：只保留落在目标网段/端口的 rtp 地址
 python scripts/update.py collect import --url https://example.com/xxx.m3u
 
-# 3) 把候选合并进主清单（默认 dry-run，加 --apply 才写盘）
+# 4) 把候选合并进主清单（默认 dry-run，加 --apply 才写盘）
 python scripts/update.py collect merge --from-file sources/discovered_multicast.txt
 python scripts/update.py collect merge --from-file sources/discovered_multicast.txt --apply
 ```
 
-`scan` 只能在**四川移动家宽内**运行：它要本机加入 IGMP 组播组收流，GitHub Actions 的境外 runner 收不到，所以采集永远是本地手动动作，CI 只负责发布。扫描开始前会先用 `config.collect.verify_group` 指定的已知有流地址做环境校验，不在组播网内会直接中止，不会写出任何错误结果。
+| 子命令 | 作用 | 是否写盘 |
+| --- | --- | --- |
+| `collect check` | 逐条实测**主清单已有**的地址，产出实测报告；加 `--apply` 按实测结果重写主清单 | `--apply` 才写 |
+| `collect scan` | 扫描网段中**清单之外**的地址，把有流的新地址写入候选文件 | 写候选文件 |
+| `collect import` | 把外部清单里落在目标网段/端口的地址并入候选 | 写候选文件 |
+| `collect merge` | 把候选合并进主清单 | `--apply` 才写 |
+
+常用参数：
+
+| 参数 | 适用 | 说明 |
+| --- | --- | --- |
+| `--port 5140` | check / scan | 组播端口，默认取 `config.collect.port`（四川移动为 `5140`） |
+| `--iface 192.168.x.x` | check / scan | 绑定本机网卡。多网卡必须指定接光猫 IPTV 口那块，否则组播 JOIN 走错网卡 |
+| `--timeout 1.0` | check / scan | 单地址探测超时，默认取 `config.collect.probe_timeout` |
+| `--skip-verify` | check / scan | 跳过对照组校验直接开扫（已确认在网内、只想快点看数据时用） |
+| `--verify-group 239.11.0.65` | check / scan | 覆盖对照组地址，可逗号分隔多个，任一有流即通过 |
+| `--sample 8` | scan | 每段只取 8 个地址抽样，先确认网段是否正确 |
+| `--hosts A,B` | scan | 只探指定地址，不展开网段 |
+| `--only-free` | scan | 只扫清单里还没有的地址 |
+| `--report path.md` | check / scan | 输出 Markdown 报告（有流/无流清单、速率、耗时） |
+| `--apply` | check / scan / merge | 真正写盘 |
+
+`check` 与 `scan` 只能在**四川移动家宽内**运行：它们要本机加入 IGMP 组播组收流，GitHub Actions 的境外 runner 收不到，所以实测永远是本地手动动作，CI 只负责发布。开跑前会先用 `config.collect.verify_groups`（默认 `239.11.0.65`）指定的已知有流地址做环境校验，**不在组播网内会直接 `[scan][ABORT]` 中止并退出码 3，不会写出任何文件**，避免把整份清单误判成失效。
 
 ### 组播探测的三条硬约束
 
@@ -244,7 +275,7 @@ python scripts/update.py collect merge --from-file sources/discovered_multicast.
 人工核对时抓一帧台标截图即可：
 
 ```bash
-ffmpeg -y -i rtp://239.x.x.x:9000 -frames:v 1 -t 6 preview.jpg
+ffmpeg -y -i rtp://239.x.x.x:5140 -frames:v 1 -t 6 preview.jpg
 ```
 
 ### Windows 本机定时
@@ -362,7 +393,7 @@ sc-iptv-sources/
 | 排序数据 | 来自离线实测表 `sources/channel_resolution.json`（键为完整播放 URL，值为宽高与编码）。CI 用 `--no-check` **不联网探测**，只读本地表；表里查不到的地址按「未知分辨率」排在该频道最后 |
 | 分组与台标 | 同一频道的各档相邻排列且 `group-title` 相同；每条 `#EXTINF` 都带 `tvg-id="基准频道名"`，播放器可据此匹配台标与节目单 |
 
-举例：`四川卫视` 有 2160 与 1080 两组组播地址，在组播清单里输出 `四川卫视 4K`（`rtp://239.x.x.138:9000`）与 `四川卫视HD`（`rtp://239.x.x.1:9000`）；在 all 清单里再额外保留它的单播线路，因与已输出的 `四川卫视HD` 重名，命名为 `四川卫视HD(单播)`。`CCTV5+` 的两条 1080p 组播地址分辨率相同，只留编码 h264、优先组播的那一条，输出 `CCTV5+HD`；其单播线路在 all 清单中输出为 `CCTV5+HD(单播)`。
+举例：`四川卫视` 有 2160 与 1080 两组组播地址，在组播清单里输出 `四川卫视 4K`（`rtp://239.x.x.138:5140`）与 `四川卫视HD`（`rtp://239.x.x.1:5140`）；在 all 清单里再额外保留它的单播线路，因与已输出的 `四川卫视HD` 重名，命名为 `四川卫视HD(单播)`。`CCTV5+` 的两条 1080p 组播地址分辨率相同，只留编码 h264、优先组播的那一条，输出 `CCTV5+HD`；其单播线路在 all 清单中输出为 `CCTV5+HD(单播)`。
 
 ### 为什么 all 清单不跨源合并
 
@@ -440,6 +471,36 @@ all 清单的「同源分桶」由 `scripts/update.py` 的 `aggregate_lines(...,
 
 - 组播频道：编辑 `sources/cmcc_sc_multicast.txt`，每行 `名称,rtp://ip:port`，空行和 `#` 注释会被忽略；
 - 单播频道：改 `config.json` 的 `unicast_sources`（换上游），或在下游自行拼接。
+
+### 7. 这个组播清单是实采的吗
+
+目前**不是**。`sources/cmcc_sc_multicast.txt` 的 312 条来自公开渠道整理（GitHub 公开清单、恩山论坛帖子），只在四川移动家宽内验证过「环境能收到组播」这一层，**没有逐条实测每个地址是否有流**。
+
+要变成实采版，在自家四川移动宽带内做一步：
+
+```bash
+# 只验证，产出报告，不动清单
+python scripts/update.py collect check --report sources/check_report.md
+
+# 看过报告、确认结论合理后再落盘
+python scripts/update.py collect check --report sources/check_report.md --apply
+
+# 重新生成 dist
+python scripts/update.py --no-check
+```
+
+`--apply` 只保留实测有流的频道，并在文件头部保留原有注释；若一条都没测到有流，脚本会拒绝重写（防止把清单清空）。
+
+### 8. `collect check` 报 `[scan][ABORT]` 退出码 3
+
+说明对照组地址收不到码流，当前网络大概率不在四川移动组播网络内，**脚本已中止且没写任何文件**。按顺序排查：
+
+1. 是否直连四川移动家宽（公司网、手机热点、校园网都不行）；
+2. 网卡是否接在光猫 IPTV 口；多网卡时用 `--iface` 指定那块网卡的 IPv4（脚本启动时会打印本机全部 IPv4）；
+3. 端口 `5140` 是否被播放器或 udpxy 占用；
+4. 对照组地址本身可能已失效，换一个已知能播的地址：`--verify-group <该地址>`。
+
+已用其它方式确认网内有组播、只想先看数据时，可加 `--skip-verify` 跳过校验。
 
 ---
 
