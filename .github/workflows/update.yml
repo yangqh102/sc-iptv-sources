@@ -31,9 +31,11 @@ jobs:
           python-version: '3.11'
 
       # 只做清单整理与发布，不探测：托管 runner 在公网既收不到组播（扫出来全是无流），
-      # 也探不通重庆移动网内的单播地址（启用 --check 会误删源），因此固定 --no-check。
+      # 也探不通四川移动网内的单播地址（启用 --check 会误删源），因此固定 --no-check。
+      # 脚本在无上游源时也会把三份 m3u 写入 dist（空壳 + 注释），保证产物发布链路可用，
+      # 因此这里不再用 || echo 吞掉异常，失败要暴露出来。
       - name: Update sources
-        run: python scripts/update.py --no-check --out dist || echo "上游源尚未配置，本次跳过发布"
+        run: python scripts/update.py --no-check --out dist
 
       - name: Show outputs
         run: |

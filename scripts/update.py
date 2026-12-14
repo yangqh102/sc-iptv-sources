@@ -520,6 +520,8 @@ def write_m3u(
     lines = ["#EXTM3U"]
     if updated_at:
         lines.append("%s%s（北京时间）" % (UPDATE_NOTE_PREFIX, updated_at))
+    if not entries:
+        lines.append("# 本次运行无该清单条目（上游源尚未配置），文件保留以便订阅地址可用")
     for name, url in entries:
         base = channel_base(name)
         lines.append(
@@ -669,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
             break
         print("[WARN] 解析为空 %s" % source, file=sys.stderr)
 
-    # 2. 全部失败则回退到旧清单
+    # 2. 全部失败则回退到旧清单；仍无内容时继续发布（三份 m3u 照常写入 dist，单播为空壳）
     if not unicast:
         if fallback.exists():
             unicast = parse_m3u(fallback.read_text(encoding="utf-8-sig"))
@@ -679,8 +681,11 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         else:
-            print("[ERROR] 无可用单播源，且无兜底文件 %s" % fallback, file=sys.stderr)
-            return 1
+            print(
+                "[WARN] 无可用单播源，且无兜底文件 %s：本次单播清单为空，仍发布 dist 三份文件"
+                % fallback,
+                file=sys.stderr,
+            )
 
     unicast = dedup_by_url(unicast)
     unicast = sort_entries(unicast)
