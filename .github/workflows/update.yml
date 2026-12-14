@@ -37,8 +37,8 @@ jobs:
 
       - name: Show outputs
         run: |
-          if [ ! -d dist ]; then
-            echo "dist 未生成（上游源尚未配置），跳过统计"
+          if ! ls dist/* >/dev/null 2>&1; then
+            echo "dist 内暂无文件（上游源尚未配置），跳过统计"
             exit 0
           fi
           ls -l dist
