@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地临时产物
+*.log
+tmp/
+
+# 采集候选清单（collect 子命令本地生成）
+sources/discovered_*.txt
+
+# 本地生成物
+dist/

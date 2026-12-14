@@ -1,0 +1,104 @@
+name: Update IPTV Sources
+
+on:
+  schedule:
+    # UTC 20:30 = 北京时间 04:30
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+    inputs:
+      scan:
+        description: '在 self-hosted Windows runner 上执行组播全段扫描'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-iptv-sources
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 只做清单整理与发布，不探测：托管 runner 在公网既收不到组播（扫出来全是无流），
+      # 也探不通重庆移动网内的单播地址（启用 --check 会误删源），因此固定 --no-check。
+      - name: Update sources
+        run: python scripts/update.py --no-check --out dist || echo "上游源尚未配置，本次跳过发布"
+
+      - name: Show outputs
+        run: |
+          ls -l dist
+          {
+            echo "## IPTV 源生成结果"
+            echo ""
+            echo "| 文件 | 行数 | 字节数 |"
+            echo "| --- | ---: | ---: |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in dist/*; do
+            name=$(basename "$f")
+            lines=$(wc -l < "$f")
+            bytes=$(wc -c < "$f")
+            first=$(head -n 1 "$f")
+            echo "--- $name: ${lines} 行, ${bytes} 字节"
+            echo "    首行: $first"
+            echo "| $name | $lines | $bytes |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "共 $(ls -1 dist | wc -l) 个文件，目录总大小 $(du -sh dist | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iptv-sources
+          path: dist
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git add -f dist
+          git diff --staged --quiet || git commit -m "chore: update sources $(date -u +'%Y-%m-%d')"
+          git push
+
+  scan:
+    # 组播扫描必须运行在重庆移动宽带内的机器上：托管 runner 在公网收不到组播，
+    # 扫描结果全部为“无流”。因此本 job 限定 self-hosted，且只在手动触发并勾选
+    # scan 时运行，避免误提交空候选清单。
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.scan == true }}
+    runs-on: [self-hosted, windows]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # scan 命令串行探测 config.collect.segments 下全部地址，不跳过任何末位；
+      # 开头的环境校验会先探已知有流的对照组，不在组播网内会直接中止，不会写出错误结果。
+      - name: Scan multicast
+        run: python scripts/update.py collect scan --only-free --report sources/scan_report.md
+
+      - name: Upload scan result
+        uses: actions/upload-artifact@v4
+        with:
+          name: multicast-scan
+          path: |
+            sources/discovered_multicast.txt
+            sources/scan_report.md
+          retention-days: 30
+          if-no-files-found: warn

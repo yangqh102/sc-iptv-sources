@@ -1,0 +1,5 @@
+# 四川移动 IPTV 组播清单（人工维护）
+# 每行格式：频道名,rtp://组播地址:端口
+# 示例：CCTV1综合,rtp://239.x.x.x:9000
+# 待补充：需在四川移动宽带内实测扫描或从运营商 EPG 导出后填入。
+# 扫描命令：python scripts/update.py collect scan --segment <四川组播网段>

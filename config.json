@@ -1,0 +1,24 @@
+{
+  "unicast_sources": [],
+  "multicast_file": "sources/cmcc_sc_multicast.txt",
+  "dist_dir": "dist",
+  "proxy_prefix": "https://gh-proxy.com/",
+  "lines": {
+    "collapse_same_resolution": true,
+    "prefer": "h264_then_multicast"
+  },
+  "check": {
+    "timeout": 8,
+    "workers": 24,
+    "magic": "#EXTM3U"
+  },
+  "collect": {
+    "segments": [],
+    "port": 9000,
+    "probe_timeout": 1.0,
+    "min_bytes": 4000,
+    "min_packets": 6,
+    "verify_group": "",
+    "upstream_sources": []
+  }
+}
