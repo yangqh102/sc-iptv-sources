@@ -18,10 +18,13 @@
       "239.11.0.0/24"
     ],
     "port": 5140,
+    "iface": "",
     "probe_timeout": 1.0,
     "min_bytes": 4000,
     "min_packets": 6,
-    "verify_group": "239.11.0.65",
+    "verify_groups": [
+      "239.11.0.65"
+    ],
     "upstream_sources": []
   }
 }

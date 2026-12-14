@@ -15,6 +15,9 @@
     python scripts/update.py                  # 抓取 + 探测（家宽下使用）
     python scripts/update.py --no-check       # 抓取但不探测（CI 环境使用）
     python scripts/update.py collect scan     # 扫描组播网段，找出清单外的频道
+    python scripts/update.py collect scan --sample 8          # 抽样，先确认网段是否正确
+    python scripts/update.py collect scan --iface 192.168.1.10  # 多网卡时绑定 IPTV 口那块网卡
+    python scripts/update.py collect check --report sources/check_report.md  # 逐条实测主清单
     python scripts/update.py collect import --url <外部清单地址>
     python scripts/update.py collect merge --from-file sources/discovered_multicast.txt --apply
 """
@@ -866,51 +869,39 @@ def read_channel_file(path: Path) -> list[tuple[str, str]]:
     return read_channel_file_text(path.read_text(encoding="utf-8-sig"))
 
 
+def local_ipv4_list() -> list[str]:
+    """列出本机非回环 IPv4 地址，供多网卡环境确认要绑定哪块网卡。"""
+    addrs: list[str] = []
+    try:
+        _, _, ips = socket.gethostbyname_ex(socket.gethostname())
+        addrs.extend(ips)
+    except OSError:
+        pass
+    try:
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe_sock.connect(("223.5.5.5", 53))
+            addrs.append(probe_sock.getsockname()[0])
+        finally:
+            probe_sock.close()
+    except OSError:
+        pass
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for ip in addrs:
+        if ip and not ip.startswith("127.") and ip not in seen:
+            seen.add(ip)
+            result.append(ip)
+    return result
+
+
 def probe_multicast(
-    ip: str, port: int, timeout: float, min_bytes: int, min_packets: int = 10
+    ip: str, port: int, timeout: float, min_bytes: int, min_packets: int = 10,
+    iface: str = "",
 ) -> dict:
     """加入组播组并尝试收流，判断该地址是否有码流。"""
-    result = {"ip": ip, "port": port, "alive": False, "bytes": 0, "packets": 0,
-              "kbps": 0.0, "error": ""}
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(("", port))
-    except OSError as exc:
-        sock.close()
-        result["error"] = "bind %d 失败: %s" % (port, exc)
-        return result
-
-    mreq = struct.pack("4s4s", socket.inet_aton(ip), socket.inet_aton("0.0.0.0"))
-    try:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-    except OSError as exc:
-        sock.close()
-        result["error"] = "加入组播失败: %s" % exc
-        return result
-
-    sock.settimeout(0.5)
-    start = time.time()
-    total = 0
-    packets = 0
-    try:
-        while time.time() - start < timeout:
-            if total >= min_bytes and packets >= min_packets:
-                break
-            try:
-                data, _ = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            total += len(data)
-            packets += 1
-    finally:
-        sock.close()
-
-    elapsed = max(time.time() - start, 0.001)
-    result.update(bytes=total, packets=packets,
-                  kbps=round(total * 8 / elapsed / 1000, 1))
-    result["alive"] = total >= min_bytes and packets >= min_packets
-    return result
+    return probe_hosts_serial([ip], port, timeout, min_bytes, min_packets, iface)[0]
 
 
 def _drain(sock) -> None:
@@ -926,12 +917,18 @@ def _drain(sock) -> None:
 
 
 def _probe_on_socket(
-    sock, ip: str, port: int, timeout: float, min_bytes: int, min_packets: int
+    sock, ip: str, port: int, timeout: float, min_bytes: int, min_packets: int,
+    iface: str = "",
 ) -> dict:
-    """在已绑定的 socket 上探测单个组播地址，探测完立即 LEAVE。"""
+    """在已绑定的 socket 上探测单个组播地址，探测完立即 LEAVE。
+
+    iface 为本机网卡地址：多网卡（以太网 / Wi-Fi / 虚拟机 / VPN）时 IGMP 默认从
+    默认路由那块网卡发出，收不到光猫 IPTV 口的组播，必须显式指定接 IPTV 口的地址。
+    """
     result = {"ip": ip, "port": port, "alive": False, "bytes": 0, "packets": 0,
               "kbps": 0.0, "error": ""}
-    mreq = struct.pack("4s4s", socket.inet_aton(ip), socket.inet_aton("0.0.0.0"))
+    mreq = struct.pack(
+        "4s4s", socket.inet_aton(ip), socket.inet_aton(iface or "0.0.0.0"))
     try:
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
     except OSError as exc:
@@ -971,6 +968,7 @@ def probe_hosts_serial(
     timeout: float,
     min_bytes: int,
     min_packets: int,
+    iface: str = "",
 ) -> list[dict]:
     """串行探测一批组播地址：复用同一个 socket 逐组 JOIN，探完立即 LEAVE。
 
@@ -984,7 +982,7 @@ def probe_hosts_serial(
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind(("", port))
+        sock.bind((iface or "", port))
     except OSError as exc:
         sock.close()
         for ip in hosts:
@@ -995,7 +993,8 @@ def probe_hosts_serial(
     try:
         for ip in hosts:
             results.append(
-                _probe_on_socket(sock, ip, port, timeout, min_bytes, min_packets))
+                _probe_on_socket(sock, ip, port, timeout, min_bytes, min_packets,
+                                 iface))
     finally:
         sock.close()
     return results
@@ -1078,6 +1077,68 @@ def expand_hosts(segments: list[str]) -> list[str]:
     return hosts
 
 
+def resolve_verify_groups(raw, collect_cfg: dict) -> list[str]:
+    """解析环境校验对照组：--verify-group 支持逗号分隔多地址，传空字符串表示跳过。"""
+    if raw is not None:
+        return [p.strip() for p in str(raw).replace(";", ",").split(",") if p.strip()]
+    groups = [str(g).strip() for g in (collect_cfg.get("verify_groups") or [])
+              if str(g).strip()]
+    single = str(collect_cfg.get("verify_group") or "").strip()
+    if single and single not in groups:
+        groups.insert(0, single)
+    return groups
+
+
+def resolve_iface(raw, collect_cfg: dict) -> str:
+    """解析组播绑定网卡：命令行优先，其次 config.collect.iface，空表示走默认路由。"""
+    if raw is not None:
+        return str(raw).strip()
+    return str(collect_cfg.get("iface") or "").strip()
+
+
+def verify_environment(
+    groups: list[str], port: int, timeout: float, min_bytes: int, min_packets: int,
+    iface: str,
+) -> bool:
+    """用已知有流的对照组校验当前网络能否收到组播码流。
+
+    托管 runner 在公网收不到组播，不做这一步会把整段地址都判成无流，甚至误清清单。
+    对照组给多个时任一有流即通过——公开整理来的参照地址本身可能已经失效。
+    """
+    local_ips = local_ipv4_list()
+    print("[scan] 本机 IPv4：%s" % (", ".join(local_ips) or "未取到"))
+    if iface:
+        print("[scan] 组播绑定网卡：%s" % iface)
+    elif len(local_ips) > 1:
+        print("[scan] 检测到多块网卡：若收不到码流，用 --iface <接光猫 IPTV 口那块网卡的 IPv4> 重试")
+
+    if not groups:
+        print("[scan] 未配置对照组，跳过环境校验：无流结果可能只是网络不对，请自行判断")
+        return True
+
+    for group in groups:
+        ref = probe_multicast(
+            group, port, max(timeout, 1.5), min_bytes, min_packets, iface)
+        if ref["error"]:
+            print("[scan] 对照组 %s 探测失败：%s" % (group, ref["error"]))
+            continue
+        if ref["alive"]:
+            print("[scan] 环境校验通过：对照组 %s 有流 %dB %.1fkbps"
+                  % (group, ref["bytes"], ref["kbps"]))
+            return True
+        print("[scan] 对照组 %s:%d 收不到码流（%dB / %d 包）"
+              % (group, port, ref["bytes"], ref["packets"]))
+
+    print("[scan][ABORT] 全部对照组都收不到码流，当前环境大概率不在四川移动组播网络内。")
+    print("[scan] 排查顺序：① 是否直连四川移动家宽（不是公司网/手机热点）；"
+          "② 网卡是否接在光猫 IPTV 口，多网卡时用 --iface 指定；"
+          "③ 端口 %d 是否被播放器或 udpxy 占用；④ 对照组地址本身可能已失效。" % port)
+    print("[scan] 若你已用其他方式实测某个地址有流，用 --verify-group 该地址重跑；"
+          "传 --verify-group \"\" 可跳过校验。")
+    print("[scan] 已中止，未写入任何文件。")
+    return False
+
+
 def cmd_scan(args, config: dict) -> int:
     collect_cfg = config.get("collect", {})
     multicast_path = ROOT / config.get("multicast_file", "sources/cmcc_sc_multicast.txt")
@@ -1102,27 +1163,36 @@ def cmd_scan(args, config: dict) -> int:
         print("[scan] 忽略 --workers=%d：组播探测只能串行，并行会大量漏检"
               % args.workers)
 
-    # 网络环境校验：先探一个已知有流的对照组。托管 runner 在公网收不到组播，
-    # 不加这一步会把整段都判成无流，甚至误清清单。
-    verify = (args.verify_group if args.verify_group is not None
-              else collect_cfg.get("verify_group", ""))
-    if verify:
-        ref = probe_multicast(verify, port, max(timeout, 1.5), min_bytes, min_packets)
-        if ref["error"]:
-            print("[scan][ABORT] 对照组 %s 探测失败：%s" % (verify, ref["error"]))
-            return 2
-        if not ref["alive"]:
-            print("[scan][ABORT] 对照组 %s:%d 收不到码流（%dB / %d 包）。"
-                  % (verify, port, ref["bytes"], ref["packets"]))
-            print("[scan] 当前环境不在四川移动组播网络内（如 GitHub 托管 runner），"
-                  "扫描结果无意义；已中止，未写入任何文件。")
-            print("[scan] 请在家庭宽带本地或自建 self-hosted runner 上执行。")
-            return 3
-        print("[scan] 环境校验通过：对照组 %s 有流 %dB" % (verify, ref["bytes"]))
+    iface = resolve_iface(args.iface, collect_cfg)
 
-    hosts = expand_hosts(segments)
+    # 网络环境校验：先探已知有流的对照组。托管 runner 在公网收不到组播，
+    # 不加这一步会把整段都判成无流，甚至误清清单。
+    verify_groups = ([] if args.skip_verify
+                     else resolve_verify_groups(args.verify_group, collect_cfg))
+    if not verify_environment(verify_groups, port, timeout, min_bytes, min_packets,
+                              iface):
+        return 3
+
+    raw_hosts = [h.strip() for h in str(args.hosts or "").replace(";", ",").split(",")
+                 if h.strip()]
+    if raw_hosts:
+        hosts = raw_hosts
+        print("[scan] 只探测指定地址 %d 个" % len(hosts))
+    else:
+        hosts = expand_hosts(segments)
+        if args.sample and args.sample > 0:
+            sampled: list[str] = []
+            for seg in segments:
+                pool = [str(h) for h in ipaddress.ip_network(seg, strict=False).hosts()]
+                step = max(1, len(pool) // args.sample)
+                sampled.extend(pool[::step][:args.sample])
+            hosts = sampled
+            print("[scan] 抽样模式：每段最多 %d 个地址，用于先确认网段是否对" % args.sample)
+
     if args.only_free:
-        hosts = [h for h in hosts if url_last_octet("rtp://%s:%d" % (h, port)) not in known]
+        before = len(hosts)
+        hosts = [h for h in hosts if h not in known]
+        print("[scan] --only-free 跳过清单已有地址 %d 个" % (before - len(hosts)))
 
     print("[scan] 网段 %s 端口 %d 共 %d 个地址（清单已有 %d 条），串行探测，超时 %.1fs"
           % (",".join(segments), port, len(hosts), len(known), timeout))
@@ -1197,6 +1267,108 @@ def cmd_scan(args, config: dict) -> int:
 
     if args.apply and new_items:
         append_channels(multicast_path, new_items, dry_run=False)
+    return 0
+
+
+def cmd_check(args, config: dict) -> int:
+    """逐条验证主清单里的组播地址是否真的有流，用实测结果替换公开整理的清单。"""
+    collect_cfg = config.get("collect", {})
+    multicast_path = ROOT / config.get("multicast_file", "sources/cmcc_sc_multicast.txt")
+    entries = parse_multicast(multicast_path)
+    if not entries:
+        print("[check] 主清单为空或不存在：%s" % multicast_path)
+        return 2
+
+    port = int(args.port if args.port is not None
+               else collect_cfg.get("port", DEFAULT_PORT))
+    timeout = float(args.timeout if args.timeout is not None
+                    else collect_cfg.get("probe_timeout", 2.0))
+    min_bytes = int(args.min_bytes if args.min_bytes is not None
+                    else collect_cfg.get("min_bytes", 8000))
+    min_packets = int(args.min_packets if args.min_packets is not None
+                      else collect_cfg.get("min_packets", 10))
+    iface = resolve_iface(args.iface, collect_cfg)
+    verify_groups = ([] if args.skip_verify
+                     else resolve_verify_groups(args.verify_group, collect_cfg))
+    if not verify_environment(verify_groups, port, timeout, min_bytes, min_packets,
+                              iface):
+        return 3
+
+    hosts: list[str] = []
+    seen: set[str] = set()
+    for _, url in entries:
+        host = url_host(url)
+        if host and host not in seen:
+            seen.add(host)
+            hosts.append(host)
+
+    print("[check] 清单 %s 共 %d 条，去重地址 %d 个，串行逐条验证，超时 %.1fs"
+          % (multicast_path.name, len(entries), len(hosts), timeout))
+    started = time.time()
+    results = probe_hosts_serial(hosts, port, timeout, min_bytes, min_packets,
+                                 iface)
+    elapsed = time.time() - started
+    alive = {res["ip"]: res for res in results if res["alive"]}
+    errors = [res for res in results if res["error"]]
+
+    kept = [(name, url) for name, url in entries if url_host(url) in alive]
+    dead = [(name, url) for name, url in entries if url_host(url) not in alive]
+
+    print("[check] 有流 %d 条，无流 %d 条，错误 %d 个，耗时 %.0fs"
+          % (len(kept), len(dead), len(errors), elapsed))
+    for name, url in dead[:40]:
+        print("  - 无流 %-14s %s" % (name, url))
+    if len(dead) > 40:
+        print("  ... 其余 %d 条见报告（建议加 --report）" % (len(dead) - 40))
+    if errors:
+        print("[check] 错误样例：%s -> %s" % (errors[0]["ip"], errors[0]["error"]))
+
+    if args.report:
+        report_path = ROOT / args.report
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "# 四川移动组播清单实测报告", "",
+            "| 项目 | 值 |", "| --- | --- |",
+            "| 时间 | %s |" % time.strftime("%Y-%m-%d %H:%M:%S"),
+            "| 清单文件 | %s |" % multicast_path.name,
+            "| 端口 / 网卡 | %d / %s |" % (port, iface or "默认路由"),
+            "| 探测参数 | 超时 %.1fs，阈值 %dB/%d 包，串行 JOIN |"
+            % (timeout, min_bytes, min_packets),
+            "| 清单条数 | %d |" % len(entries),
+            "| 实测有流 | %d |" % len(kept),
+            "| 实测无流 | %d |" % len(dead),
+            "| 探测错误 | %d |" % len(errors),
+            "| 耗时 | %.0f 秒 |" % elapsed, "",
+            "## 有流", "", "| 频道 | 地址 | 速率 |", "| --- | --- | --- |",
+        ]
+        for name, url in kept:
+            lines.append("| %s | %s | %.1f kbps |"
+                         % (name, url, alive[url_host(url)]["kbps"]))
+        lines += ["", "## 无流", "", "| 频道 | 地址 |", "| --- | --- |"]
+        for name, url in dead:
+            lines.append("| %s | %s |" % (name, url))
+        report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print("[check] 实测报告已写入 %s" % args.report)
+
+    if args.apply:
+        if not kept:
+            print("[check] 实测有流 0 条，拒绝重写清单（避免清空）")
+            return 3
+        header: list[str] = []
+        for line in multicast_path.read_text(encoding="utf-8-sig").splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            header.append(line)
+        while header and not header[-1].strip():
+            header.pop()
+        body = ["%s,%s" % (name, url) for name, url in kept]
+        multicast_path.write_text("\n".join(header + body) + "\n", encoding="utf-8")
+        print("[check] 已按实测结果重写清单：保留 %d 条，剔除 %d 条 -> %s"
+              % (len(kept), len(dead), multicast_path))
+        print("[check] 下一步：python scripts/update.py --no-check 重新生成 dist")
+    else:
+        print("[check] 未加 --apply：只验证不写盘")
     return 0
 
 
@@ -1325,12 +1497,40 @@ def build_collect_parser() -> argparse.ArgumentParser:
     scan.add_argument("--workers", type=int, default=None,
                       help="已废弃：组播探测必须串行，传入大于 1 会被忽略")
     scan.add_argument("--verify-group", default=None,
-                      help="扫描前用该已知有流地址校验网络环境；传空字符串跳过校验")
+                      help="扫描前用已知有流地址校验网络环境，逗号分隔可给多个（任一有流即通过）；"
+                           "传空字符串跳过校验")
+    scan.add_argument("--skip-verify", action="store_true",
+                      help="跳过对照组环境校验（已确认自己在四川移动网内时用）")
+    scan.add_argument("--iface", default=None,
+                      help="绑定本机网卡 IPv4（多网卡时指定接光猫 IPTV 口那块），默认走默认路由")
+    scan.add_argument("--hosts", default="",
+                      help="只探测指定地址，逗号分隔，跳过网段展开")
+    scan.add_argument("--sample", type=int, default=0,
+                      help="抽样模式：每段只取 N 个地址，先确认网段是否正确")
     scan.add_argument("--report", default="", help="扫描报告输出路径（Markdown）")
     scan.add_argument("--only-free", action="store_true", help="只扫主清单里没有的地址")
     scan.add_argument("--out", default=DEFAULT_COLLECT_OUT, help="候选文件输出路径")
     scan.add_argument("--apply", action="store_true", help="扫描后直接并入主清单")
     scan.set_defaults(func=cmd_scan)
+
+    chk = sub.add_parser("check", help="逐条验证主清单里的组播地址是否真的有流（实采替换）")
+    chk.add_argument("--port", type=int, default=None, help="组播端口，默认取 config.collect.port")
+    chk.add_argument("--timeout", type=float, default=None,
+                     help="单地址探测超时秒数，默认取 config.collect.probe_timeout")
+    chk.add_argument("--min-bytes", type=int, default=None,
+                     help="判定有流的字节阈值，默认取 config.collect.min_bytes")
+    chk.add_argument("--min-packets", type=int, default=None,
+                     help="判定有流的包数阈值，默认取 config.collect.min_packets")
+    chk.add_argument("--skip-verify", action="store_true",
+                     help="跳过对照组环境校验")
+    chk.add_argument("--iface", default=None,
+                     help="绑定本机网卡 IPv4，默认走默认路由")
+    chk.add_argument("--verify-group", default=None,
+                     help="扫描前用已知有流地址校验网络环境，逗号分隔可给多个；传空字符串跳过")
+    chk.add_argument("--report", default="", help="实测报告输出路径（Markdown）")
+    chk.add_argument("--apply", action="store_true",
+                     help="用实测结果重写主清单（只保留有流的频道）")
+    chk.set_defaults(func=cmd_check)
 
     imp = sub.add_parser("import", help="从外部 m3u/txt 导入目标网段频道")
     imp.add_argument("--url", action="append", help="外部清单地址或本地路径（可多次）")
@@ -1361,6 +1561,6 @@ def collect_main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     _argv = sys.argv[1:]
-    if _argv and _argv[0] in ("collect", "scan", "import", "merge"):
+    if _argv and _argv[0] in ("collect", "scan", "check", "import", "merge"):
         sys.exit(collect_main(_argv))
     sys.exit(main())
