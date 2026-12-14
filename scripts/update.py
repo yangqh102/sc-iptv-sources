@@ -655,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
     dist_dir.mkdir(parents=True, exist_ok=True)
     fallback = dist_dir / "cmcc_sc_unicast.m3u"
 
-    # 1. 抓取单播源：所有源都抓，合并后统一去重（任一源失效不影响其它源）
+    # 1. 抓取单播源
     unicast: list[tuple[str, str]] = []
     for source in config.get("unicast_sources", []):
         try:
@@ -666,10 +666,10 @@ def main(argv: list[str] | None = None) -> int:
 
         parsed = parse_m3u(text)
         if parsed:
-            unicast.extend(parsed)
-            print("[INFO] 采纳单播源：%s（%d 条）" % (source, len(parsed)))
-        else:
-            print("[WARN] 解析为空 %s" % source, file=sys.stderr)
+            unicast = parsed
+            print("[INFO] 采用单播源：%s（%d 条）" % (source, len(parsed)))
+            break
+        print("[WARN] 解析为空 %s" % source, file=sys.stderr)
 
     # 2. 全部失败则回退到旧清单；仍无内容时继续发布（三份 m3u 照常写入 dist，单播为空壳）
     if not unicast:

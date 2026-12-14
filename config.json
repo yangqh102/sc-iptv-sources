@@ -1,8 +1,5 @@
 {
-  "unicast_sources": [
-    "https://raw.githubusercontent.com/zilong7728/Collect-IPTV/main/best_sorted.m3u8",
-    "https://raw.githubusercontent.com/iptv-org/iptv/master/streams/cn.m3u"
-  ],
+  "unicast_sources": [],
   "multicast_file": "sources/cmcc_sc_multicast.txt",
   "dist_dir": "dist",
   "proxy_prefix": "https://gh-proxy.com/",
