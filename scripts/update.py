@@ -65,9 +65,11 @@ RESOLUTION_FILE = "sources/channel_resolution.json"
 # 名称尾部标记：线路标记、画质/备用/测试标记，会逐层剥离得到「基准频道名」
 LINE_TAG_RE = re.compile(r"\s*[·・]\s*线路\s*\d+\s*$")
 NAME_MARK_RE = re.compile(
-    r"(?:[（(【\[](?:备|备用|备线|测试|测试源|测试信号)[)）】\]]|UHD|FHD|HD|8K|4K|高清|超清|标清)\s*$",
+    r"(?:[（(【\[](?:备|备用|备线|测试|测试源|测试信号)[)）】\]]|UHD|FHD|HD|高清|超清|标清)\s*$",
     re.IGNORECASE,
 )
+# 注：4K / 8K 不在此列——它们是独立上星频道（CCTV4K、CCTV8K、湖南卫视4K 等），
+# 剥离会把 4K 频道并进同名高清频道而丢源。
 # CCTV 编号统一：CCTV-1 / CCTV 1 / CCTV01 -> CCTV1，CCTV5+ 保留加号
 CCTV_RE = re.compile(r"^CCTV[\s\-_·]*0*(\d{1,3})\s*(\+)?", re.IGNORECASE)
 NAME_EDGE_CHARS = " \t-·_、｜|"
@@ -812,10 +814,14 @@ def is_skip_name(name: str) -> bool:
     return name in IGNORED_NAMES or name in UNRESOLVED_NAMES
 
 
-def load_name_map(rel_path: str = NAME_MAP_FILE) -> dict[int, str]:
-    """读取 IP 末位 -> 频道名 的命名表，格式 `IP末位,频道名`。"""
+def load_name_map(rel_path: str = NAME_MAP_FILE) -> dict[str, str]:
+    """读取命名表，格式 `完整IP,频道名` 或 `IP末位,频道名`。
+
+    四川移动同时使用 239.10.0.0/24 与 239.11.0.0/24，末位在两段间会重号，
+    因此推荐写完整 IP；只写末位的旧格式仍然兼容（先匹配完整 IP，再回落末位）。
+    """
     path = ROOT / rel_path
-    mapping: dict[int, str] = {}
+    mapping: dict[str, str] = {}
     if not path.exists():
         return mapping
     for raw in path.read_text(encoding="utf-8-sig").splitlines():
@@ -824,10 +830,23 @@ def load_name_map(rel_path: str = NAME_MAP_FILE) -> dict[int, str]:
             continue
         key, name = line.split(",", 1)
         key, name = key.strip(), name.strip()
-        if not key.isdigit():
+        if not key:
             continue
-        mapping[int(key)] = name
+        mapping[key] = name
     return mapping
+
+
+def resolve_name(mapping: dict[str, str], host: str | None) -> str:
+    """按完整 IP 优先、末位兜底查命名表，查不到返回空串。"""
+    if not host:
+        return ""
+    return mapping.get(host) or mapping.get(host.split(".")[-1]) or ""
+
+
+def url_host(url: str) -> str | None:
+    """取出 rtp/udp 地址里的完整 IP，用于清单内唯一性判断（不能用末位，双网段会重号）。"""
+    matched = RTP_URL_RE.search(url)
+    return matched.group(1) if matched else None
 
 
 def url_last_octet(url: str) -> int | None:
@@ -1004,14 +1023,15 @@ def filter_by_segment(
 
 
 def append_channels(path: Path, items: list[tuple[str, str]], dry_run: bool = True) -> int:
-    """把候选追加进主清单；URL 或 IP 末位已存在的跳过。"""
+    """把候选追加进主清单；URL 或完整 IP 已存在的跳过。"""
     existing = parse_multicast(path)
     known_urls = {url for _, url in existing}
-    known_ip = {url_last_octet(url) for _, url in existing}
+    known_hosts = {url_host(url) for _, url in existing}
+    known_hosts.discard(None)
     added: list[tuple[str, str]] = []
     for name, url in items:
-        last = url_last_octet(url)
-        if url in known_urls or (last is not None and last in known_ip):
+        host = url_host(url)
+        if url in known_urls or (host is not None and host in known_hosts):
             continue
         added.append((name, url))
 
@@ -1061,7 +1081,7 @@ def expand_hosts(segments: list[str]) -> list[str]:
 def cmd_scan(args, config: dict) -> int:
     collect_cfg = config.get("collect", {})
     multicast_path = ROOT / config.get("multicast_file", "sources/cmcc_sc_multicast.txt")
-    known = {url_last_octet(url) for _, url in parse_multicast(multicast_path)}
+    known = {url_host(url) for _, url in parse_multicast(multicast_path)}
     known.discard(None)
 
     segments = parse_segments(args.segment, collect_cfg)
@@ -1120,7 +1140,7 @@ def cmd_scan(args, config: dict) -> int:
             alive.append(res)
 
     for res in alive:
-        tag = "已知" if url_last_octet("rtp://%s:%d" % (res["ip"], port)) in known else "新增"
+        tag = "已知" if res["ip"] in known else "新增"
         print("  有流 %-16s %dB %.1fkbps [%s]"
               % (res["ip"], res["bytes"], res["kbps"], tag))
     print("[scan] 有流 %d 个，无流 %d 个，错误 %d 个，耗时 %.0fs"
@@ -1135,10 +1155,10 @@ def cmd_scan(args, config: dict) -> int:
     new_items: list[tuple[str, str]] = []
     for res in alive:
         url = "rtp://%s:%d" % (res["ip"], res["port"])
-        last = url_last_octet(url)
-        if last in known:
+        host = url_host(url)
+        if host in known:
             continue
-        name = name_map.get(last) or PLACEHOLDER_PREFIX + str(last)
+        name = resolve_name(name_map, host) or PLACEHOLDER_PREFIX + str(res["ip"].split(".")[-1])
         if is_skip_name(name):
             continue
         new_items.append((name, url))
@@ -1267,9 +1287,9 @@ def cmd_merge(args, config: dict) -> int:
     named: list[tuple[str, str]] = []
     dropped = 0
     for name, url in items:
-        last = url_last_octet(url)
-        if name.startswith(PLACEHOLDER_PREFIX) and last in name_map:
-            name = name_map[last]
+        renamed = resolve_name(name_map, url_host(url))
+        if name.startswith(PLACEHOLDER_PREFIX) and renamed:
+            name = renamed
         if is_skip_name(name):
             dropped += 1
             continue
